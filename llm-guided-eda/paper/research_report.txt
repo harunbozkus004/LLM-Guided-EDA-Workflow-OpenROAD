@@ -1,0 +1,416 @@
+Improving LLM Reliability in Electronic Design Automation Through Retrieval-Augmented Generation and Execution-Guided Error Correction
+
+Harun Bozkus
+
+Abstract
+
+Can retrieval, tool-execution feedback and iterative repair make an LLM reliable at
+writing OpenROAD Tcl scripts for ASIC physical design? I built a 50-task benchmark with
+independent, state-based validators and an execution-grounded agent, and ran a
+six-configuration ablation with a local open-weights model, Qwen3.6-35B-A3B, on a pinned
+OpenROAD build. Single-shot generation without documentation completed 4% of tasks, mostly
+by calling commands that do not exist in the installed version. Version-matched retrieval
+raised that to 33%, and adding execution feedback with up to four attempts reached 48%.
+Feedback helped little without retrieval, and neither hybrid retrieval nor extra attempts
+made a detectable difference. A follow-up that adds the syntax card of the failing command
+to each repair prompt reached 53%. The results come from one model, one design and three
+runs, and run-to-run variation is large, so they are indicative only.
+
+1. Introduction
+
+Ask a language model for an OpenROAD script and it will often call a command that the
+installed version does not have. The tool rejects the script, and the model has no way to
+tell why. I wanted to know how much of that unreliability goes away when the model gets
+the right documentation, sees the tool's errors and is allowed to try again.
+
+Physical design makes the problem harder than general coding. Engineers drive EDA tools
+through version-specific Tcl interfaces that act on a stateful design database, so a
+script can use a real command in the wrong state, such as placing before a floorplan
+exists or routing without tracks. A model can also report numbers that look plausible and
+were never computed.
+
+The question is whether retrieval-augmented generation, tool-execution feedback and
+iterative error correction substantially improve the reliability of an LLM on real
+physical-design scripting. I contribute a 50-task OpenROAD benchmark whose validators
+check the final design state, an execution-grounded agent, and a controlled ablation over
+six configurations, with one follow-up, that separates the contribution of each component.
+
+2. Related work
+
+Two earlier systems sit closest on the tool-use side. ChipNeMo (M. Liu et al., 2023a)
+adapted LLMs to chip design through domain-adaptive pretraining and retrieval, and
+included an EDA script-generation assistant. I do no fine-tuning, so my setup tests what
+retrieval and execution feedback alone can do for an off-the-shelf model. ChatEDA (He et
+al., 2023) had an LLM plan and call an RTL-to-GDSII flow on OpenROAD through a tool API.
+In my setup the model writes the Tcl itself, and that is where the version-specific
+command errors enter.
+
+On retrieval, ORAssistant (Kaintura et al., 2024) is a RAG assistant over OpenROAD
+documentation and the nearest relative of my retrieval-only configuration, except that it
+answers questions while my agent's output is executed and validated. EDA Corpus (Wu et
+al., 2024) supplies question-answer and prompt-script pairs for OpenROAD. My own knowledge
+base comes from the documentation at the exact commit I run, since command names changed
+between versions. I follow RAG (Lewis et al., 2020) and combine BM25 with dense
+embeddings, because exact command and option names make lexical matching important for
+tool documentation.
+
+VerilogEval (M. Liu et al., 2023b) and RTLCoder (S. Liu et al., 2023) score
+hardware-description-language generation. A physical-design script can run cleanly and
+still leave the design in the wrong state, so I score the resulting state and not the
+text.
+
+For repair I build on ReAct (Yao et al., 2023), Reflexion (Shinn et al., 2023) and
+Self-Debugging (Chen et al., 2023), which use execution feedback to revise programs. In my
+results feedback alone did little, because an error about a command the model invented
+does not say what the right command is. SWE-agent (Yang et al., 2024) argues that the
+agent-computer interface strongly affects success, and my structured execution results and
+design-state probe are in the same spirit.
+
+3. Methodology
+
+3.1 Environment, benchmark and validators
+
+All experiments use OpenROAD 2.0-10927-g0922eecb9 (Ajayi et al., 2019), a November 2023
+build, with the Nangate45 platform and the gcd reference design from OpenROAD's own tests.
+The documentation I index comes from the same commit, so retrieved syntax matches the
+binary that runs the script. Many commands differ from newer releases. report_cell_usage,
+for example, does not exist in this build, so version awareness is part of every task.
+
+Each task starts from one of eight immutable database snapshots produced by the reference
+flow. A harness preamble loads the snapshot, liberty file, SDC and RC settings, and the
+agent's script is then sourced. After every execution a design-state probe records the
+actual database state, and neither the agent's state manager nor the validators rely on
+the model's claims. Every execution runs in a fresh directory under a static policy and a
+macOS Seatbelt profile that deny network access and process execution, and a timeout and
+memory watchdog bound each run. Seeds are derived per call from experiment, configuration,
+run, task and attempt, so runs are independent samples that can be reproduced exactly, and
+a replay cache keyed on the prompt lets configurations share identical first attempts. The
+model was served by llama.cpp build b11829 (June 2026), and Matplotlib 3.11.0 drew the
+figures. OpenSTA and OpenROAD-flow-scripts come from commits contemporaneous with
+OpenROAD, and the repository documents the rest of the harness.
+
+The 50 tasks cover floorplanning (8), placement (10), timing analysis (8), clock-tree
+synthesis (6), routing (8), inspection and reporting (6) and optimization and repair (4).
+Eighteen are easy, 17 medium and 15 hard. Each gives an instruction in engineering terms
+without Tcl syntax, a starting state, the required output files and a validator.
+
+Validators check the resulting design state and output files and ignore which commands
+ran. They compare the probe and the files with ground truth computed by trusted Tcl
+queries, reload the original SDC so that relaxing constraints cannot fake a timing result,
+and parse numbers out of reports so a fabricated report fails. I checked them with 649
+control scripts: reference and alternative solutions that must pass, and plausible wrong
+ones (wrong values, skipped prerequisites, fabricated reports, destructive shortcuts) and
+an empty script that must fail. My first versions were not good enough. Going back through
+each category to write wrong scripts that still passed, and correct ones that failed,
+turned up validators that were too strict and others that were too lenient. I fixed them,
+added controls for each case and reran everything. All 649 controls now behave as expected
+across the 50 evaluation tasks and 8 development tasks.
+
+3.2 Agent
+
+The model is Qwen3.6-35B-A3B, a mixture-of-experts model with about 3B active parameters
+per token, run as a 4-bit Q4_K_M GGUF in non-thinking mode. Sampling follows the model
+card's instruct settings: temperature 0.7, top-p 0.8, top-k 20 and presence penalty 0,
+since code repeats identifiers. On a development task, non-thinking mode was about 4.5
+times faster than thinking mode with the same code-block compliance, which is why I chose
+it. A fixed system prompt (expert physical-design engineer, documented commands of the
+stated version only, one tcl block) and a user message with the task and design context
+are shared by all configurations. They differ only in the optional documentation and
+feedback sections.
+
+The retrieval corpus has 1,632 chunks from 1,180 documents: tool READMEs, per-command
+syntax cards from define_cmd_args, the OpenSTA manual, official example scripts, and ORFS
+scripts and docs. Hybrid retrieval fuses BM25 (Robertson & Zaragoza, 2009) with BGE
+embeddings (Xiao et al., 2023) in a FAISS index (Johnson et al., 2021) using reciprocal
+rank fusion (Cormack et al., 2009), and injects the top six chunks. On a separate
+40-question retrieval set, recall@6 was 0.875 for vectors alone, 0.800 for BM25 and 0.925
+for hybrid.
+
+After each execution the agent's own verifier checks for a clean run, the requested output
+files and the expected state change. It never sees the benchmark validator. A rule-based
+classifier then labels a failure as one of ten types: invalid command, invalid argument,
+Tcl syntax, missing prerequisite, missing file, incorrect design context, runtime failure,
+unsafe command, validation failure or tool error. The repair prompt carries the error, the
+failing line, tool errors and warnings, the output tail, the probed design state, the
+self-check findings, a hint for the error type and, with RAG, newly retrieved
+documentation. The model returns a complete corrected script.
+
+3.3 Protocol and statistics
+
+There are six configurations: A baseline (single shot), B RAG (single shot), C feedback
+with iterative correction but no RAG, D full agent (hybrid RAG, feedback, up to four
+attempts), E the full agent with vector-only retrieval, and F the full agent limited to
+one repair. Each runs all 50 tasks three times, 900 episodes in total. I added a seventh
+configuration, G, afterwards (Section 4.7). The model, prompts, design context, snapshots,
+the 300 s timeout per execution and the validators are identical across configurations,
+and success is the validator's verdict on the final script. I developed prompts only on 8
+separate tasks and ran the 50 evaluation tasks once, after freezing development.
+
+Completion is the mean and standard deviation over runs. Recovery is the share of episodes
+with a failed first attempt that ended in a pass. Differences use paired bootstrap 95%
+confidence intervals over tasks and exact McNemar tests (McNemar, 1947) on run-matched
+(task, run) pairs, with Holm correction (Holm, 1979) over the planned contrasts. Cochran's
+Q (Cochran, 1950) and Wilcoxon signed-rank tests (Wilcoxon, 1945) on per-task outcomes
+serve as less sensitive checks.
+
+4. Results
+
+4.1 Main results
+
+  Configuration      RAG             Feedback  Attempts  Completion %  Per run %     Recovery %  Final failure %
+  -----------------  --------------  --------  --------  ------------  ------------  ----------  ---------------
+  A baseline         none            no        1         4.0 ± 0.0     4 / 4 / 4     n/a         94.0
+  B RAG              hybrid          no        1         32.7 ± 3.1    32 / 30 / 36  n/a         57.3
+  C feedback         none            yes       4         13.3 ± 2.3    16 / 12 / 12  9.7         72.7
+  D full             hybrid          yes       4         48.0 ± 6.0    54 / 48 / 42  24.3        20.7
+  E vector-only      vector          yes       4         46.0 ± 4.0    50 / 42 / 46  30.4        24.7
+  F single repair    hybrid          yes       2         43.3 ± 1.2    44 / 44 / 42  21.9        40.0
+  G targeted repair  hybrid + cards  yes       4         53.3 ± 5.0    58 / 54 / 48  32.0        20.7
+
+Final failure is the share of final scripts that did not execute cleanly. Configurations
+A, C and B rank in that order in every run, and all three sit below D, E and F in every
+run. Among D, E and F the order changes between runs, and the full agent's own range
+across runs (42 to 54%) is as wide as the gaps between them.
+
+4.2 Planned contrasts
+
+Delta is the paired difference in mean per-task success. The a-only and b-only columns
+count (task, run) pairs that only the first or only the second configuration solved.
+
+  Contrast                               Delta (pp) [95% CI]  McNemar a-only / b-only  Holm p
+  -------------------------------------  -------------------  -----------------------  -------
+  A vs B (retrieval, single shot)        +28.7 [18.7, 38.7]   3 / 46                   < 0.001
+  A vs C (feedback, no retrieval)        +9.3 [3.3, 16.7]     1 / 15                   0.002
+  B vs D (feedback, with retrieval)      +15.3 [7.3, 24.0]    9 / 32                   0.002
+  A vs D (full system vs. baseline)      +44.0 [32.7, 55.3]   0 / 66                   < 0.001
+  D vs E (vector-only vs. hybrid)        -2.0 [-10.0, 5.3]    17 / 14                  0.720
+  D vs F (one repair vs. four attempts)  -4.7 [-12.7, 2.7]    18 / 11                  0.530
+
+Cochran's Q over the six configurations on per-task majority outcomes was 65.8 (df 5, p <
+0.001). The majority-vote and Wilcoxon tests are less sensitive than McNemar. For B vs. D
+the Holm-adjusted majority-vote p is 0.116, and for A vs. C it is 0.062 (Wilcoxon 0.052),
+so the two feedback effects are less certain than the table suggests.
+
+4.3 Where the gain comes from
+
+Retrieval mostly fixed command knowledge. Without documentation, 60.7% of baseline first
+attempts failed with invalid_command and 26.7% with invalid_argument. Retrieval cut these
+to 24.0% and 14.7%. Feedback turned such errors into passes mainly when the repair prompt
+carried documentation. Among episodes whose first attempt hit invalid_command, the full
+agent recovered 10 of 29, the vector-only agent 23 of 46, and the feedback agent without
+retrieval 7 of 96.
+
+Most of the repair benefit arrives on the second attempt, which supplies about 70% of what
+D gains between one and four attempts (Figure 1).
+
+[Figure 1. Cumulative task completion by attempt, mean over runs.]
+
+Semantic failures remain. At the end, 47 of D's 78 failed episodes were scripts that ran
+cleanly and failed the validator (E: 44 of 81, F: 25 of 85). The agent's verifier did not
+catch them. Recovery from a first-attempt validation failure was 0 of 15 for D, 0 of 11
+for E and 0 of 16 for F, and every recovery in these configurations started from an
+execution error.
+
+4.4 Category and difficulty
+
+Floorplanning and placement were strongest and inspection and reporting weakest (Figure
+2). Difficulty shows the same split. D completed 78% of easy tasks, 43% of medium and 18%
+of hard, and on hard tasks the configurations improved only from 0 to 7% up to 13 to 18%.
+Each category cell holds 4 to 10 tasks, so a single cell can swing on one task.
+
+[Figure 2. Completion by category and configuration, mean over runs.]
+
+4.5 Failed executions and cost
+
+Counted over every execution, failures per episode rose with the number of attempts (0.57
+for B, 1.45 for D, 3.29 for C), but for the final script a user would actually receive,
+failures fell from 94% in A to 21% in D. All inference was local, so there was no API
+cost, and C was the most expensive per solved task at about 220,000 tokens against about
+42,000 for D.
+
+4.6 Hybrid vs. vector-only retrieval, and one repair vs. four attempts
+
+Neither comparison showed a detectable difference. D was 2 pp above E with a confidence
+interval that includes zero, even though hybrid retrieval had the better offline recall.
+F, with one repair, completed 43.3%, 4.7 pp below D, at about half the cost: 1.66 LLM
+calls per task against 2.43, about 80 s of wall time against 210 s, and about 21,000
+tokens per solved task against 42,000. F ended with more failed final executions than D
+(40% against 21%, the largest category being tool_error), but fewer scripts that ran
+cleanly and were wrong (25 against 47 failed episodes).
+
+4.7 Follow-up: targeted syntax cards on repair
+
+Most repairable failures name a specific command, so G is D with one change. When a repair
+follows an execution error, the prompt also contains the exact syntax card, parsed from
+this OpenROAD version's own command definitions, for the commands named in the failing
+line or error message. If the command does not exist in this build, the prompt says so and
+shows the cards of the closest documented names. No extra LLM calls are made. G replays
+D's first attempts, so the two differ only after a failed first attempt. I built and
+checked the change on the 8 development tasks (G solved 5 of 8 and D 6 of 8, a one-task
+difference in one run), froze it, and ran it once on the 50 evaluation tasks for three
+runs.
+
+                                                 D full          G targeted repair
+  ---------------------------------------------  --------------  -----------------
+  Completion % (mean ± SD)                       48.0 ± 6.0      53.3 ± 5.0
+  Per run %                                      54 / 48 / 42    58 / 54 / 48
+  Recovery after a failed first attempt          24.3% (25/103)  32.0% (33/103)
+  Final scripts that ran cleanly but were wrong  47              39
+  Final failure %                                20.7            20.7
+  Tokens per solved task                         42,100          37,700
+
+G beat D by 5.3 pp (95% CI [0.7, 10.7]; McNemar 2 vs. 10 discordant pairs, p = 0.039;
+Wilcoxon p = 0.033) and was ahead in every run. On per-task majority outcomes the
+difference is not significant (p = 0.625). The gain comes from repairs: endings with a
+clean-but-wrong script fell from 47 to 39 while the share ending in an execution error
+stayed at 21%. My guess is that the exact option list let the model pick the option that
+produces the requested result, but I compared aggregate counts only and did not read the
+episodes one by one.
+
+5. Discussion
+
+Grounding in version-matched documentation was the largest single lever (+28.7 pp), and
+feedback added another +15.3 pp on top of it. The two complement each other: feedback gave
++9.3 pp without retrieval and +15.3 pp with it, and retrieval gave +28.7 pp without
+feedback and +34.7 pp with it (C to D, a descriptive comparison and not a planned
+contrast). Most failures were knowledge failures, a command that does not exist in this
+build, which retrieval addresses directly and feedback can fix only when the repair prompt
+carries the right syntax.
+
+Returns from repair diminish quickly: one repair already achieved most of the four-attempt
+result at about half the cost, and more attempts might add a few points at a rising price.
+
+The feedback-only agent had a failure of its own. In C, 62 of the 393 repair attempts
+began with free-text deliberation (for example, "In OpenROAD 2.0, the Clock Tree Synthesis
+(CTS) might be handled by a different command or flow...") instead of a script, so the
+first line was executed as a Tcl command and failed with invalid command name "In". This
+happened only in C. Without documentation, the model reasoned aloud about which commands
+might exist instead of committing to code. It is a property of this model, prompt and
+script-extraction code, so C measures feedback in this particular agent and says little
+about feedback in general. I had frozen the agent before the evaluation runs and left it
+that way instead of fixing the extraction.
+
+Other things went differently from what my checks promised. Hybrid retrieval beat
+vector-only retrieval offline and did not end to end. The first validators were wrong in
+both directions, and I only trusted them after rerunning every control. The agent's own
+self-check cannot see semantic errors, so most of the failures that remain are scripts
+that look fine to the agent and fail the validator.
+
+The full agent scored 54%, 48% and 42% in its three runs. Per-call seeds make each run an
+independent sample, so this spread is sampling noise in the model, and two runs would have
+understated it.
+
+Targeted documentation helped more at repair time than generic retrieval did. The repair
+prompt already contained documentation retrieved with the error text, and adding the card
+for the command that failed raised completion by 5.3 pp at no extra model calls. The
+evidence is moderate, since it is not significant on the stricter majority-vote test, but
+it fits the main finding that what limits this model is exact knowledge of this tool
+version's commands. The baseline is probably low in part because the pinned OpenROAD is a
+late-2023 build, so many plausible command names do not exist in it. I did not isolate
+this experimentally. A stronger or thinking-mode model would likely have a higher baseline
+and less headroom for retrieval.
+
+6. Limitations
+
+All results are for one local, quantized model in non-thinking mode, and frontier or
+thinking-mode models may behave differently. All tasks use gcd on Nangate45 with one
+pinned OpenROAD build, and I did not try larger designs, macros or other platforms. The
+experiment does not show that hybrid retrieval beats vector-only retrieval, that four
+attempts beat one repair, or that the results carry over to other models, designs or tool
+versions.
+
+Three runs give only crude standard deviations, and the bootstrap intervals resample
+tasks, which captures task variance better than model variance. Holm correction covers
+only the planned contrasts, and the category and difficulty breakdowns are descriptive. I
+designed G after seeing which errors the full agent failed to repair on the evaluation
+tasks. It uses no task-specific information and was frozen after a check on the
+development tasks, but some optimism remains, and its p-value of 0.039 is not adjusted for
+being a follow-up.
+
+I wrote the tasks, validators and agent myself. The Tcl commands were model-generated.
+No physical-design expert has audited all 50 tasks. The knowledge base includes official
+OpenROAD example scripts. I excluded the reference solutions, but examples can resemble
+the tasks, so retrieval gains may be larger than they would be on novel tasks. The
+40-question retrieval set had no development split, so the recall numbers may be
+optimistic. The agent's self-check also rejects a correct answer when a requested report
+is legitimately empty, which on task RT-05 (a DRC report for a design with no
+violations) cost E and F three episodes each.
+
+7. Conclusion and future work
+
+Version-matched documentation did most of the work for this model, and execution feedback
+paid off mainly when the repair prompt carried that documentation. Beyond the first
+repair, extra attempts bought little, and the failures that remain are increasingly
+scripts that run cleanly and are wrong, which the agent cannot detect. Putting the exact
+syntax of the failing command into the repair prompt helped further at no extra model
+calls, so I would spend effort on error-specific context before adding attempts. The next
+steps that would most improve the evidence are a model-size and thinking-mode sweep, a
+self-check that verifies results against the design database, more designs and platforms,
+and an independent expert audit of the validators.
+
+References
+
+- Ajayi, T., Chhabria, V. A., Fogaça, M., Hashemi, S., Hosny, A., Kahng, A. B., et al.
+  (2019). Toward an open-source digital flow: First learnings from the OpenROAD project.
+  In Proceedings of the 56th Annual Design Automation Conference (DAC 2019).
+- Chen, X., Lin, M., Schärli, N., & Zhou, D. (2023). Teaching large language models to
+  self-debug. arXiv:2304.05128. Published at ICLR 2024.
+
+- Cochran, W. G. (1950). The comparison of percentages in matched samples. Biometrika,
+  37(3/4), 256-266.
+- Cormack, G. V., Clarke, C. L. A., & Büttcher, S. (2009). Reciprocal rank fusion
+  outperforms Condorcet and individual rank learning methods. In Proceedings of the 32nd
+  International ACM SIGIR Conference on Research and Development in Information Retrieval
+  (pp. 758-759).
+
+- He, Z., Wu, H., Zhang, X., Yao, X., Zheng, S., Zheng, H., & Yu, B. (2023). ChatEDA: A
+  large language model powered autonomous agent for EDA. arXiv:2308.10204. Published in
+  IEEE Transactions on Computer-Aided Design of Integrated Circuits and Systems, 2024.
+- Holm, S. (1979). A simple sequentially rejective multiple test procedure. Scandinavian
+  Journal of Statistics, 6(2), 65-70.
+
+- Johnson, J., Douze, M., & Jégou, H. (2021). Billion-scale similarity search with GPUs.
+  IEEE Transactions on Big Data, 7(3), 535-547. arXiv:1702.08734.
+- Kaintura, A., R, P., Luar, S. S., & Almeida, I. I. (2024). ORAssistant: A custom
+  RAG-based conversational assistant for OpenROAD. arXiv:2410.03845.
+
+- Lewis, P., Perez, E., Piktus, A., Petroni, F., Karpukhin, V., Goyal, N., Küttler, H.,
+  Lewis, M., Yih, W., Rocktäschel, T., Riedel, S., & Kiela, D. (2020). Retrieval-augmented
+  generation for knowledge-intensive NLP tasks. In Advances in Neural Information
+  Processing Systems 33 (NeurIPS 2020).
+- Liu, M., Ene, T.-D., Kirby, R., Cheng, C., Pinckney, N., Liang, R., et al. (2023a).
+  ChipNeMo: Domain-adapted LLMs for chip design. arXiv:2311.00176.
+
+- Liu, M., Pinckney, N., Khailany, B., & Ren, H. (2023b). VerilogEval: Evaluating large
+  language models for Verilog code generation. In 2023 IEEE/ACM International Conference
+  on Computer Aided Design (ICCAD). arXiv:2309.07544.
+- Liu, S., Fang, W., Lu, Y., Zhang, Q., Zhang, H., & Xie, Z. (2023). RTLCoder:
+  Outperforming GPT-3.5 in design RTL generation with our open-source dataset and
+  lightweight solution. arXiv:2312.08617. Published at the IEEE International Workshop on
+  LLM-Aided Design (LAD), 2024.
+
+- McNemar, Q. (1947). Note on the sampling error of the difference between correlated
+  proportions or percentages. Psychometrika, 12(2), 153-157.
+- Robertson, S., & Zaragoza, H. (2009). The probabilistic relevance framework: BM25 and
+  beyond. Foundations and Trends in Information Retrieval, 3(4), 333-389.
+
+- Shinn, N., Cassano, F., Gopinath, A., Narasimhan, K., & Yao, S. (2023). Reflexion:
+  Language agents with verbal reinforcement learning. In Advances in Neural Information
+  Processing Systems 36 (NeurIPS 2023).
+- Wilcoxon, F. (1945). Individual comparisons by ranking methods. Biometrics Bulletin,
+  1(6), 80-83.
+
+- Wu, B.-Y., Sharma, U., Kankipati, S. R. D., Yadav, A., George, B. K., Guntupalli, S. R.,
+  Rovinski, A., & Chhabria, V. A. (2024). EDA Corpus: A large language model dataset for
+  enhanced interaction with OpenROAD. In 2024 IEEE LLM Aided Design Workshop (LAD).
+  arXiv:2405.06676.
+- Xiao, S., Liu, Z., Zhang, P., Muennighoff, N., Lian, D., & Nie, J.-Y. (2023). C-Pack:
+  Packaged resources to advance general Chinese embedding. arXiv:2309.07597. Published at
+  SIGIR 2024.
+
+- Yang, J., Jimenez, C. E., Wettig, A., Lieret, K., Yao, S., Narasimhan, K., & Press, O.
+  (2024). SWE-agent: Agent-computer interfaces enable automated software engineering. In
+  Advances in Neural Information Processing Systems 37 (NeurIPS 2024).
+- Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan, K., & Cao, Y. (2023). ReAct:
+  Synergizing reasoning and acting in language models. In International Conference on
+  Learning Representations (ICLR 2023).
